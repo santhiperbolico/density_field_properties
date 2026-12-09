@@ -1,0 +1,55 @@
+{
+  "run_name": "pipeline_haloscope_subbox_0_200_local",
+  "general": {
+    "sim_hlist": "output/haloscope_1gpc/subbox_0_200_mpc_h/unit/hlist_1.00000.list",
+    "fastpm_list": "output/haloscope_1gpc/subbox_0_200_mpc_h/fastpm/out_8_with_pid.list",
+    "repo_root": ".",
+    "output_dir": "output/haloscope_1gpc/subbox_0_200_mpc_h",
+    "input_features": ["overdensity", "tidal_anisotropy"]
+  },
+  "pipeline": {
+    "environment_features": {
+      "enabled": false,
+      "n_grid": 512,
+      "targets": [
+        {
+          "name": "unit",
+          "work_dir": "output/haloscope_1gpc/subbox_0_200_mpc_h/unit",
+          "catalog_layout": "hlist"
+        },
+        {
+          "name": "fastpm",
+          "work_dir": "output/haloscope_1gpc/subbox_0_200_mpc_h/fastpm",
+          "catalog_layout": "rockstar_list"
+        }
+      ]
+    },
+    "preprocessing": {
+      "enabled": true,
+      "hr_parquet_name": "halos_sim_preprocessed.parquet",
+      "lr_parquet_name": "halos_fastpm_preprocessed.parquet",
+      "sample": {
+        "box_size_mpc_h": 200,
+        "min_mass_msun_h": 3.219885e12,
+        "get_min_mass_lr_from_hmf": true,
+        "max_mass_msun_h": null,
+        "max_sim_halos": null,
+        "max_fastpm_halos": null
+      },
+      "mass_correction": {
+        "method": "matching_ml",
+        "correction_column": "M200b_cal"
+      }
+    },
+    "haloscope": {
+      "enabled": false,
+      "run_holdout_validation": false,
+      "min_bin_size": 9,
+      "enriched_parquet_name": "fastpm_out_8_haloscope_tidal_enriched.parquet"
+    },
+    "validation": {
+      "enabled": false,
+      "n_grid": 256
+    }
+  }
+}
