@@ -27,6 +27,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from numpy.fft import rfftn
+from tqdm import tqdm
 
 from density_field_properties.environment_properties.cic.cic_deposit import (
     delta_field_from_saved_cic,
@@ -295,7 +296,7 @@ def load_data(
     return catalog, delta_field, float(box_size_mpc_h)
 
 
-def catalog_b1_column(  # noqa: C901
+def catalog_b1_column_v1(  # noqa: C901
     catalog: pd.DataFrame,
     delta_field: np.ndarray,
     box_size_mpc_h: float,
@@ -306,10 +307,21 @@ def catalog_b1_column(  # noqa: C901
     halo_batch_size: int = DEFAULT_HALO_BATCH_SIZE,
 ) -> pd.Series:
     """
-    Paranjape / HALOSCOPE halo-by-halo linear bias b1 for every catalog row.
+    Deprecated full-grid Paranjape / HALOSCOPE halo-by-halo linear bias b1.
 
-    Low-k estimator: in each log-k shell average ``P_hm`` and ``P_mm``, form
-    the ratio, then combine shells with weights proportional to k^3 (eq. 8).
+    Do not use in new code. Call ``catalog_b1_column`` instead.
+
+    This version builds CIC phases on the full ``rfftn`` array of shape
+    ``(n, n, n/2+1)`` for every halo (eight complex exponentials per mode)
+    and then keeps only modes with ``k < k_max``. At ``n = 512`` that grid
+    is ~6.7e7 modes, so almost all work is discarded and memory forces a
+    batch size of one halo. ``catalog_b1_column`` is algebraically the same
+    estimator (k^3-weighted ``<P_hm>/<P_mm>`` in log-k shells, eq. 8). It
+    restricts the sum to integer modes with ``|i| <= ceil(k_max / k_f)``,
+    factorizes the eight CIC corners into a product of one-dimensional
+    two-corner sums, and folds bin averages into a coefficient per mode, so
+    each halo is a matrix-vector product (~1e3 operations instead of
+    ~1e8-1e9).
 
     Parameters
     ----------
@@ -392,7 +404,11 @@ def catalog_b1_column(  # noqa: C901
         )
         halo_batch_size = max_batch_by_memory
 
-    for start in range(0, n_halos, halo_batch_size):
+    for start in tqdm(
+        range(0, n_halos, halo_batch_size),
+        desc="catalog_b1_column_v1",
+        unit="batch",
+    ):
         end = min(start + halo_batch_size, n_halos)
         batch_positions = positions_mpc_h[start:end]
         x = batch_positions[:, 0]
@@ -447,6 +463,138 @@ def catalog_b1_column(  # noqa: C901
         ratio_stack = np.stack(ratios, axis=1)
         weight_array = np.asarray(used_weights, dtype=np.float64)
         bias[start:end] = (ratio_stack * weight_array).sum(axis=1) / weight_array.sum()
+
+    return pd.Series(bias, index=catalog.index, name="b1")
+
+
+def catalog_b1_column(
+    catalog: pd.DataFrame,
+    delta_field: np.ndarray,
+    box_size_mpc_h: float,
+    *,
+    k_max_h_mpc: float = 0.1,
+    log_k_bin_edges: np.ndarray | None = None,
+    deconvolve_cic: bool = True,
+    halo_batch_size: int = DEFAULT_HALO_BATCH_SIZE,
+) -> pd.Series:
+    """
+    Paranjape / HALOSCOPE halo-by-halo linear bias b1 for every catalog row.
+
+    Low-k estimator: in each log-k shell average ``P_hm`` and ``P_mm``, form
+    the ratio, then combine shells with weights proportional to k^3 (eq. 8).
+    Algebraically the same as ``catalog_b1_column_v1``, but only integer
+    Fourier modes with ``k < k_max`` are kept, CIC phases are factorized per
+    axis, and bin weights are folded into one coefficient per mode.
+
+    Parameters
+    ----------
+    catalog : pd.DataFrame
+        Halo table with ``x``, ``y``, ``z`` in Mpc/h.
+    delta_field : np.ndarray
+        Real-space matter overdensity on a cubic CIC grid.
+    box_size_mpc_h : float
+        Box side length in Mpc/h.
+    k_max_h_mpc : float, optional
+        Maximum wavenumber in h Mpc^-1.
+    log_k_bin_edges : np.ndarray or None, optional
+        Custom log-k bin edges; scaled defaults when ``None``.
+    deconvolve_cic : bool, optional
+        Apply CIC deconvolution to the matter field in Fourier space.
+    halo_batch_size : int, optional
+        Halos processed per batch to limit memory.
+
+    Returns
+    -------
+    pd.Series
+        Per-halo b1 aligned with ``catalog.index``.
+
+    Raises
+    ------
+    ValueError
+        If ``delta_field`` is not cubic, bin edges exceed ``k_max_h_mpc``,
+        the k range reaches Nyquist, or no modes fall in the requested bins.
+    """
+    positions = np.mod(catalog[["x", "y", "z"]].to_numpy(dtype=np.float64), box_size_mpc_h)
+    n_grid = delta_field.shape[0]
+    if delta_field.shape != (n_grid, n_grid, n_grid):
+        raise ValueError("delta_field must be a cubic 3D array")
+
+    # Log-k bin edges, same convention as catalog_b1_column_v1.
+    bin_edges = log_k_bin_edges
+    if bin_edges is None:
+        if np.isclose(k_max_h_mpc, DEFAULT_K_BINS_H_MPC[-1]):
+            bin_edges = DEFAULT_K_BINS_H_MPC.copy()
+        else:
+            bin_edges = DEFAULT_K_BINS_H_MPC * (k_max_h_mpc / DEFAULT_K_BINS_H_MPC[-1])
+    if bin_edges[-1] > k_max_h_mpc + 1e-12:
+        raise ValueError("log_k_bin_edges must not extend beyond k_max_h_mpc")
+    n_bins = len(bin_edges) - 1
+
+    volume = box_size_mpc_h**3
+    dx = box_size_mpc_h / n_grid
+    k_f = 2.0 * np.pi / box_size_mpc_h
+
+    # Integer candidate modes in the rfftn half-space (iz >= 0).
+    i_max = int(np.ceil(bin_edges[-1] / k_f))
+    if i_max >= n_grid // 2:
+        raise ValueError("k range reaches the Nyquist frequency; increase n_grid")
+    i_xy = np.arange(-i_max, i_max + 1)
+    i_z = np.arange(0, i_max + 1)
+    ix, iy, iz = (a.ravel() for a in np.meshgrid(i_xy, i_xy, i_z, indexing="ij"))
+    k_mag = k_f * np.sqrt(ix**2 + iy**2 + iz**2)
+
+    # Half-open bins [edge_i, edge_i+1).
+    bin_id = np.digitize(k_mag, bin_edges) - 1
+    keep = (k_mag > 0.0) & (bin_id >= 0) & (bin_id < n_bins)
+    if not keep.any():
+        raise ValueError("No modes in the requested k range; increase n_grid or k_max.")
+    ix, iy, iz, bin_id = ix[keep], iy[keep], iz[keep], bin_id[keep]
+
+    matter_k = rfftn(delta_field) / n_grid**3
+    m = matter_k[ix % n_grid, iy % n_grid, iz]
+    del matter_k
+    if deconvolve_cic:
+        # CIC window: k * dx / (2 * pi) = i / n.
+        m = m / (np.sinc(ix / n_grid) * np.sinc(iy / n_grid) * np.sinc(iz / n_grid)) ** 2
+    p_mm = np.abs(m) ** 2 * volume
+
+    # Per-bin statistics and one coefficient per mode (independent of halo).
+    counts = np.bincount(bin_id, minlength=n_bins)
+    pmm_bin = np.bincount(bin_id, weights=p_mm, minlength=n_bins) / np.maximum(counts, 1)
+    k_centers = np.sqrt(bin_edges[1:] * bin_edges[:-1])
+    w_bin = np.where(counts > 0, k_centers**3, 0.0)
+    coef = (
+        volume
+        * np.conj(m)
+        * w_bin[bin_id]
+        / (w_bin.sum() * counts[bin_id] * (pmm_bin[bin_id] + SMALL_POWER))
+    )
+
+    # CIC phase per axis: weighted sum of the two cell corners.
+    def axis_factor(coord: np.ndarray, i_vals: np.ndarray) -> np.ndarray:
+        u = coord / dx
+        cell = np.floor(u)
+        frac = (u - cell)[:, None]
+        ph0 = np.exp(-2j * np.pi * np.outer(cell, i_vals) / n_grid)
+        ph1 = ph0 * np.exp(-2j * np.pi * i_vals / n_grid)[None, :]
+        return (1.0 - frac) * ph0 + frac * ph1
+
+    n_halos = positions.shape[0]
+    bias = np.empty(n_halos, dtype=np.float64)
+    for start in tqdm(
+        range(0, n_halos, halo_batch_size),
+        desc="catalog_b1_column",
+        unit="batch",
+    ):
+        end = min(start + halo_batch_size, n_halos)
+        pos = positions[start:end]
+        s = (
+            axis_factor(pos[:, 0], i_xy)[:, ix + i_max]
+            * axis_factor(pos[:, 1], i_xy)[:, iy + i_max]
+            * axis_factor(pos[:, 2], i_z)[:, iz]
+        )
+        # s has shape (batch, n_modes), complex.
+        bias[start:end] = (s @ coef).real
 
     return pd.Series(bias, index=catalog.index, name="b1")
 
